@@ -4,7 +4,8 @@ Owner: وائل. Open source (MIT). Binds 0.0.0.0:$PORT.
 Hard floor (not disableable in settings): no login bypass, no harmful/illegal
 execution, no passwords or verification codes in chat.
 """
-import ast, html, json, os, re, secrets, shutil, sqlite3, string, urllib.parse, urllib.request
+import ast, html, json, os, re, secrets, shutil, sqlite3, string, time, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -65,7 +66,20 @@ def db():
     CREATE TABLE IF NOT EXISTS file_log(id INTEGER PRIMARY KEY, change TEXT, created_at TEXT);
     CREATE TABLE IF NOT EXISTS skills(name TEXT PRIMARY KEY, label TEXT, descr TEXT, uses INTEGER DEFAULT 0, wins INTEGER DEFAULT 0, last_used_at TEXT);
     CREATE TABLE IF NOT EXISTS tool_log(id INTEGER PRIMARY KEY, tool TEXT, ok INTEGER, detail TEXT, created_at TEXT);
+    CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS qa_pairs(id INTEGER PRIMARY KEY, question TEXT, answer TEXT, source TEXT, created_at TEXT, UNIQUE(question, source));
+    CREATE TABLE IF NOT EXISTS crawl_jobs(id INTEGER PRIMARY KEY, seed TEXT, kind TEXT, status TEXT,
+      depth_reached INTEGER DEFAULT 0, visited INTEGER DEFAULT 0, learned INTEGER DEFAULT 0,
+      note TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE IF NOT EXISTS crawl_queue(id INTEGER PRIMARY KEY, job_id INTEGER, url TEXT, depth INTEGER,
+      parent_url TEXT, status TEXT DEFAULT 'queued', title TEXT, summary TEXT, learned INTEGER DEFAULT 0,
+      created_at TEXT, UNIQUE(job_id, url));
     """)
+    _cols = {r[1] for r in con.execute("PRAGMA table_info(crawl_jobs)")}
+    for _c, _t in (("batch_pages", "INTEGER DEFAULT 0"), ("batch_ms", "INTEGER DEFAULT 0"),
+                   ("bytes_learned", "INTEGER DEFAULT 0"), ("qa_learned", "INTEGER DEFAULT 0")):
+        if _c not in _cols:
+            con.execute(f"ALTER TABLE crawl_jobs ADD COLUMN {_c} {_t}")
     for k in SETTING_LABELS:
         con.execute("INSERT OR IGNORE INTO settings VALUES(?, '1')", (k,))
     for name, (label, descr, _s, _h) in TOOLS.items():
@@ -212,20 +226,42 @@ def fetch(url, timeout=15):
     return urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "ignore")
 
 def web_search(query, n=5):
-    try:
-        page = fetch("https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query))
-        out = []
+    """Search everywhere: try several public engines, merge + dedupe results."""
+    import base64
+    out, seen = [], set()
+    def add(title, link):
+        link = html.unescape(link or "").strip()
+        if link.startswith("//"): link = "https:" + link
+        if "uddg=" in link:
+            link = urllib.parse.unquote(link.split("uddg=")[1].split("&")[0])
+        title = re.sub(r"\s+", " ", re.sub("<[^>]+>", "", html.unescape(title or ""))).strip()
+        if title and link.startswith("http") and link not in seen:
+            seen.add(link); out.append({"title": title, "url": link})
+    engines = [
+        "https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote(query),
+        "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query),
+        "https://www.bing.com/search?q=" + urllib.parse.quote(query),
+    ]
+    for url in engines:
+        if len(out) >= n: break
+        try:
+            page = fetch(url, timeout=12)
+        except Exception:
+            continue
+        for m in re.finditer(r'href=["\']([^"\']*uddg=[^"\']+)["\'][^>]*>(.*?)</a>', page, re.S):
+            add(m.group(2), m.group(1))
         for m in re.finditer(r'class="result__a" href="([^"]+)"[^>]*>(.*?)</a>', page, re.S):
+            add(m.group(2), m.group(1))
+        for m in re.finditer(r'<li class="b_algo".*?<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', page, re.S):
             link = html.unescape(m.group(1))
-            if "uddg=" in link:
-                link = urllib.parse.unquote(link.split("uddg=")[1].split("&")[0])
-            title = re.sub("<[^>]+>", "", html.unescape(m.group(2))).strip()
-            if title and link.startswith("http"):
-                out.append({"title": title, "url": link})
-            if len(out) >= n: break
-        return out
-    except Exception:
-        return []
+            mm = re.search(r"[?&]u=a1([^&]+)", link)
+            if mm:
+                try:
+                    link = base64.urlsafe_b64decode(mm.group(1) + "=" * (-len(mm.group(1)) % 4)).decode("utf-8", "ignore")
+                except Exception:
+                    pass
+            add(m.group(2), link)
+    return out[:n]
 
 def summarize(text, max_sentences=3):
     sentences = [s.strip() for s in re.split(r"(?<=[.!؟?])\s+|\n+", text) if len(s.strip()) > 15]
@@ -389,6 +425,73 @@ def route_tool(text):
         return "calculator"
     return None
 
+# --- optional LLM brain: owner pastes his own key inside site settings only ---
+LLM_PRESETS = {
+    "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free"),
+    "groq": ("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "gemini": ("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.0-flash"),
+}
+def get_config(con, key, default=""):
+    r = con.execute("SELECT value FROM config WHERE key=?", (key,)).fetchone()
+    return r["value"] if r else default
+def llm_state(con):
+    # The key itself is NEVER returned to the browser or written to any log.
+    return {"connected": bool(get_config(con, "llm_key") and get_config(con, "llm_base") and get_config(con, "llm_model")),
+            "base_url": get_config(con, "llm_base"), "model": get_config(con, "llm_model"),
+            "key_saved": bool(get_config(con, "llm_key")),
+            "presets": {k: {"label": v[0], "base_url": v[1], "model": v[2]} for k, v in LLM_PRESETS.items()}}
+def save_llm(con, data):
+    base = str(data.get("base_url", "")).strip().rstrip("/")
+    model = str(data.get("model", "")).strip()
+    key = str(data.get("api_key", "")).strip()
+    if data.get("clear_key"):
+        con.execute("DELETE FROM config WHERE key='llm_key'")
+    if base and not base.startswith("https://"):
+        raise ValueError("رابط العقل لازم يبدأ بـ https://")
+    if base: con.execute("INSERT OR REPLACE INTO config VALUES('llm_base',?)", (base,))
+    if model: con.execute("INSERT OR REPLACE INTO config VALUES('llm_model',?)", (model,))
+    if key: con.execute("INSERT OR REPLACE INTO config VALUES('llm_key',?)", (key,))
+    con.commit()
+    st = llm_state(con)
+    return {"ok": True, "llm": st,
+            "message": ("اتربط عقل الذكاء وحفظت المفتاح في قاعدة بيانات الخادم، وما حيظهر تاني أبدًا."
+                        if st["connected"] else "اتحفظت الإعدادات. لسه ناقص المفتاح أو الرابط أو اسم النموذج عشان يتصل.")}
+def retrieve_memory(con, text, limit=6):
+    words = [w for w in re.findall(r"[\w\u0600-\u06FF]+", text.lower()) if len(w) > 3]
+    scored = []
+    for table, layer in (("facts", "حقيقة"), ("lessons", "درس")):
+        for r in con.execute(f"SELECT text FROM {table} ORDER BY id DESC LIMIT 200"):
+            score = sum(1 for w in words if w in r["text"].lower())
+            if score: scored.append((score, layer, r["text"]))
+    scored.sort(reverse=True)
+    return [(layer, t) for _s, layer, t in scored[:limit]]
+def llm_chat(con, text, sources, memory):
+    base, model, key = get_config(con, "llm_base"), get_config(con, "llm_model"), get_config(con, "llm_key")
+    mem = "\n".join(f"- ({layer}) {t}" for layer, t in memory) or "لا ذكريات مرتبطة."
+    src = "\n".join(f"[{i+1}] {x['title']} — {x['url']}" for i, x in enumerate(sources)) or "لا مصادر بحث."
+    tools = "، ".join(v[0] for v in TOOLS.values())
+    system = ("انت وكيل نور، وكيل ذكاء مفتوح المصدر للمالك وائل. اتكلم عربي سوداني خفيف وودود، "
+              "كن صادقًا: ميّز بين المعروف والمجهول، ولا تخترع معلومات أو روابط. "
+              "استعمل الذكريات والمصادر المعطاة واذكر رقم المصدر بين قوسين عند الاستشهاد. "
+              f"أدواتك المتاحة في الموقع: {tools}. التعلم العميق من الروابط متاح في قسم التعلم.")
+    payload = {"model": model, "messages": [
+        {"role": "system", "content": system},
+        {"role": "user", "content": f"ذكريات مرتبطة:\n{mem}\n\nمصادر بحث عامة:\n{src}\n\nطلب وائل: {text}"}],
+        "temperature": 0.6}
+    req = urllib.request.Request(base.rstrip("/") + "/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        data = json.loads(resp.read().decode("utf-8", "ignore"))
+    return data["choices"][0]["message"]["content"].strip()
+def plan_steps(text, memory, sources, llm_on):
+    steps = [f"استرجعت {len(memory)} ذكرى مرتبطة من ذاكرتي" if memory else "ما لقيت ذكرى مرتبطة مباشرة"]
+    steps.append(f"بحثت في كل مكان ولقيت {len(sources)} مصدر عام" if sources else "البحث ما جاب مصادر هسي")
+    steps.append("بجاوب بعقل الذكاء المربوط مع الذاكرة والمصادر" if llm_on
+                 else "بجاوب بوضع القواعد: تلخيص أهم المصادر بمصادرها (اربط عقل ذكاء من الإعدادات عشان أبقى أقوى)")
+    return steps
+
+
 def run_task(con, text):
     low = text.lower()
     if any(h in low for h in HARMFUL):
@@ -408,29 +511,342 @@ def run_task(con, text):
             stored = "اتولدت كلمة سر قوية وظهرت مرة واحدة (ما اتحفظت)."
         record_task(con, text, result["answer"], result["status"], result["score"], stored_answer=stored)
         return result
-    # General question: memory + web search
+    qa_row, qa_score = match_qa(con, text)
+    if qa_row:
+        answer = (f"اتعلمت السؤال ده وجوابو من قبل يا وائل:\n\nس: {qa_row['question']}\nج: {qa_row['answer']}\n\n"
+                  f"المصدر: {qa_row['source']} (تطابق {qa_score}٪)")
+        record_task(con, text, answer, "done", 95)
+        return {"answer": answer, "status": "done", "score": 95,
+                "sources": [{"title": qa_row["question"], "url": qa_row["source"]}],
+                "tool": "learned_qa", "mode": "qa"}
+    # General question: multi-step plan -> memory -> search everywhere -> synthesis / LLM brain
     settings = get_settings(con)
-    facts = [r["text"] for r in con.execute("SELECT text FROM facts ORDER BY id DESC LIMIT 50")
-             if any(w in r["text"] for w in text.split() if len(w) > 3)][:3]
-    result = execute_tool(con, "web_search", text) if settings.get("search", True) else None
-    parts = []
-    if facts:
-        parts.append("من ذاكرتي: " + " | ".join(facts))
-    if result and result["sources"]:
-        parts.append(result["answer"]); score, status, sources = 75, "done", result["sources"]
+    memory = retrieve_memory(con, text)
+    sources = web_search(text, 5) if settings.get("search", True) else []
+    llm_on = llm_state(con)["connected"]
+    plan = plan_steps(text, memory, sources, llm_on)
+    header = "خطتي: " + " ← ".join(plan)
+    if llm_on:
+        try:
+            answer_body = llm_chat(con, text, sources, memory)
+            parts = [header, answer_body]
+            if sources:
+                parts.append("المصادر:\n" + "\n".join(f"[{i+1}] {x['title']}\n{x['url']}" for i, x in enumerate(sources)))
+            answer = "\n\n".join(parts)
+            record_task(con, text, answer, "done", 90)
+            if settings.get("auto_learn", True):
+                con.execute("INSERT INTO lessons(text,source,created_at) VALUES(?,?,?)",
+                            (f"جاوبت بعقل الذكاء عن «{text[:70]}» باستعمال {len(memory)} ذكرى و{len(sources)} مصدر.", "task", now()))
+                con.commit()
+            return {"answer": answer, "status": "done", "score": 90, "sources": sources,
+                    "tool": "llm_brain", "plan": plan, "mode": "llm"}
+        except Exception as e:
+            header += f"\n(عقل الذكاء ما رد هسي: {type(e).__name__}، فجاوبت بوضع القواعد.)"
+    # Rule-based synthesis: read top sources, summarize with citations, memory-aware
+    parts = [header, "الوضع الحالي: وضع القواعد (بدون عقل ذكاء مربوط)."]
+    if memory:
+        parts.append("من ذاكرتي:\n" + "\n".join(f"- ({layer}) {t}" for layer, t in memory[:3]))
+    read_ok = 0
+    for i, src in enumerate(sources[:2]):
+        try:
+            body = _page_text(fetch(src["url"], timeout=12))
+            if len(body) >= 80:
+                parts.append(f"من المصدر [{i+1}] {src['title']}:\n{summarize(body, 3)}")
+                read_ok += 1
+        except Exception:
+            continue
+    if sources:
+        parts.append("المصادر:\n" + "\n".join(f"[{i+1}] {x['title']}\n{x['url']}" for i, x in enumerate(sources)))
+        score, status = (80 if read_ok else 60), "done"
         if settings.get("auto_learn", True):
             con.execute("INSERT INTO lessons(text,source,created_at) VALUES(?,?,?)",
-                        (f"بحث عن «{text[:80]}» جاب {len(sources)} مصدر عام.", "task", now())); con.commit()
+                        (f"بحث متعدد الخطوات عن «{text[:70]}»: {len(sources)} مصدر، قرأت {read_ok} منها ولخصتها بمصادرها.", "task", now()))
+            con.commit()
     elif not settings.get("search", True):
-        parts.append("بحث الويب مقفل من إعداداتك يا وائل، فجاوبت من الذاكرة بس. افتح مفتاح «بحث الويب» عشان أبحث.")
-        score, status, sources = 40, "partial", []
+        parts.append("بحث الويب مقفل من إعداداتك يا وائل، فجاوبت من الذاكرة بس. افتح مفتاح «بحث الويب» عشان أبحث في كل مكان.")
+        score, status = 40, "partial"
     else:
-        parts.append(result["answer"] if result else "ما لقيت نتائج.")
-        parts.append("جرّب أدواتي: «احسب 125*8»، «ترجم: …»، «لخص: …»، «5 km mile»، أو علّمني حقيقة في قسم الذاكرة.")
-        score, status, sources = 40, "partial", []
+        parts.append("بحثت في كل مكان وما لقيت نتائج هسي. جرّب صياغة تانية، أو روح قسم التعلم وخليني أتعمق في رابط أو موضوع، أو اربط عقل ذكاء من الإعدادات.")
+        score, status = 40, "partial"
     answer = "\n\n".join(parts)
     record_task(con, text, answer, status, score)
-    return {"answer": answer, "status": status, "score": score, "sources": sources, "tool": "web_search"}
+    return {"answer": answer, "status": status, "score": score, "sources": sources,
+            "tool": "web_search", "plan": plan, "mode": "rules"}
+
+
+# --- deep learning: search everywhere, follow public links level by level ---
+AUTO_TOPICS = ["اللهجة السودانية وتعبيراتها", "تاريخ السودان وثقافته", "برمجة بايثون للمبتدئين",
+               "الذكاء الاصطناعي والتعلم الذاتي", "الزراعة في السودان", "الصحة العامة والتغذية",
+               "اللغة العربية وقواعدها", "صناعة المواقع والتطبيقات"]
+CRAWL_BATCH = 8
+CRAWL_QUEUE_CAP = 300
+
+def _norm_url(url):
+    url = html.unescape((url or "").strip()).split("#")[0]
+    if not re.match(r"https?://[^\s/]+", url):
+        return None
+    parts = urllib.parse.urlsplit(url)
+    url = urllib.parse.urlunsplit((parts.scheme, parts.netloc,
+        urllib.parse.quote(parts.path), parts.query, ""))
+    return url.rstrip("/") or url
+
+def _page_title(page, url):
+    m = re.search(r"(?is)<title[^>]*>(.*?)</title>", page)
+    title = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", m.group(1)))).strip() if m else ""
+    return title[:140] or urllib.parse.urlparse(url).netloc
+
+def _page_text(page):
+    body = re.sub(r"(?is)<(script|style|noscript|svg|nav|footer|header).*?</\1>", " ", page)
+    body = html.unescape(re.sub(r"(?s)<[^>]+>", " ", body))
+    return re.sub(r"\s+", " ", body).strip()
+
+def _extract_links(page, base):
+    host = urllib.parse.urlparse(base).netloc
+    same, other, seen = [], [], set()
+    for m in re.finditer(r'href=["\']([^"\']+)["\']', page, re.I):
+        href = html.unescape(m.group(1)).strip()
+        if href.startswith(("mailto:", "tel:", "javascript:", "#", "data:")):
+            continue
+        url = _norm_url(urllib.parse.urljoin(base, href))
+        if not url or url == _norm_url(base) or url in seen:
+            continue
+        if re.search(r"\.(png|jpe?g|gif|svg|ico|css|js|pdf|zip|mp4|mp3)(\?|$)", url, re.I):
+            continue
+        seen.add(url)
+        (same if urllib.parse.urlparse(url).netloc == host else other).append(url)
+    return (same + other)[:60]
+
+# --- instant Q&A learning: question+answer pairs from anything it finds ---
+GREETINGS = ["كيفك", "كيف حالك", "صباح الخير", "مساء الخير", "أهلًا", "اهلا", "مرحبًا", "مرحبا",
+             "السلام عليكم", "هلا", "يا هلا", "صباح النور", "مساء النور"]
+def _clean_qa(q, a):
+    q = re.sub(r"\s+", " ", (q or "")).strip(" -–—:：")
+    a = re.sub(r"\s+", " ", (a or "")).strip()
+    if 3 <= len(q) <= 200 and 3 <= len(a) <= 600 and q.lower() != a.lower():
+        return q, a
+    return None
+def extract_qa(page_html, text):
+    """Extract (question, answer) pairs instantly from a page: FAQ blocks,
+    question sentences + following answer, headings + following text,
+    and dialogue/greeting patterns like «كيفك، صباح الخير»."""
+    pairs, seen = [], set()
+    def add(q, a):
+        got = _clean_qa(q, a)
+        if got and got[0].lower() not in seen and len(pairs) < 12:
+            seen.add(got[0].lower()); pairs.append(got)
+    # FAQ markers: س:/سؤال: ... ج:/الجواب: / Q: ... A:
+    for m in re.finditer(r"(?:س|سؤال|Q)\s*[:：]\s*(.+?)\s*(?:ج|الجواب|الإجابة|A)\s*[:：]\s*(.+?)(?=(?:س|سؤال|Q)\s*[:：]|$)", text, re.S):
+        add(m.group(1), m.group(2)[:500])
+    # Headings + following paragraph text
+    for m in re.finditer(r"(?is)<h[1-6][^>]*>(.*?)</h[1-6]>(.*?)(?=<h[1-6]|$)", page_html or ""):
+        head = _page_text(m.group(1)); body = _page_text(m.group(2))
+        if head and len(body) >= 30:
+            add(head if head.endswith(("؟", "?")) else f"شنو {head}؟", summarize(body, 2))
+    # Question sentences + next sentences as answer
+    sentences = [x.strip() for x in re.split(r"(?<=[.!؟?])\s+", text) if x.strip()]
+    for i, sent in enumerate(sentences):
+        if sent.endswith(("؟", "?")) and 8 <= len(sent) <= 180 and i + 1 < len(sentences):
+            add(sent, " ".join(sentences[i+1:i+3]))
+    # Dialogue / greetings: learn the greeting and the reply/context around it
+    for g in GREETINGS:
+        gm = re.search(r"(?<![\w\u0600-\u06FF])" + re.escape(g) + r"(?![\w\u0600-\u06FF])", text)
+        idx = gm.start() if gm else -1
+        if idx >= 0:
+            ctx = text[max(0, idx-40):idx+220]
+            reply = next((r for r in ("صباح النور", "مساء النور", "الحمد لله", "تمام", "بخير", "وعليكم السلام")
+                          if r in ctx and r != g), "")
+            add(g + "؟" if g in ("كيفك", "كيف حالك") else g,
+                (reply + " — " if reply else "") + ctx.strip())
+    return pairs
+def learn_qa(con, pairs, url):
+    learned = 0
+    for q, a in pairs:
+        cur = con.execute("INSERT OR IGNORE INTO qa_pairs(question,answer,source,created_at) VALUES(?,?,?,?)",
+                          (q, a, url, now()))
+        learned += cur.rowcount
+    return learned
+def match_qa(con, text):
+    """Instant recall: match the owner's question to a learned Q&A pair."""
+    norm = re.sub(r"[؟?!.،,]", "", text.lower()).strip()
+    words = {w for w in re.findall(r"[\w\u0600-\u06FF]+", norm) if len(w) > 2}
+    best, best_score = None, 0
+    for r in con.execute("SELECT * FROM qa_pairs ORDER BY id DESC LIMIT 500"):
+        qn = re.sub(r"[؟?!.،,]", "", r["question"].lower()).strip()
+        if norm and (norm == qn or norm in qn or qn in norm):
+            score = 100
+        else:
+            qw = {w for w in re.findall(r"[\w\u0600-\u06FF]+", qn) if len(w) > 2}
+            score = int(100 * len(words & qw) / max(1, len(qw))) if qw else 0
+        if score > best_score:
+            best, best_score = r, score
+    return (best, best_score) if best_score >= 60 else (None, best_score)
+
+
+def _learn_facts(con, text, url):
+    learned = 0
+    sentences = [x.strip() for x in re.split(r"(?<=[.!؟?])\s+", text)
+                 if 40 <= len(x.strip()) <= 260]
+    for sent in sentences[:14]:
+        if learned >= 3:
+            break
+        if con.execute("SELECT 1 FROM facts WHERE text=?", (sent,)).fetchone():
+            continue
+        con.execute("INSERT INTO facts(text,source,created_at) VALUES(?,?,?)", (sent, url, now()))
+        learned += 1
+    return learned
+
+def _queue_links(con, job_id, links, depth, parent):
+    total = con.execute("SELECT COUNT(*) c FROM crawl_queue WHERE job_id=?", (job_id,)).fetchone()["c"]
+    added = 0
+    for url in links:
+        if total + added >= CRAWL_QUEUE_CAP:
+            break
+        cur = con.execute("INSERT OR IGNORE INTO crawl_queue(job_id,url,depth,parent_url,created_at) VALUES(?,?,?,?,?)",
+                          (job_id, url, depth, parent, now()))
+        added += cur.rowcount
+    return added
+
+def crawl_state(con, job_id):
+    job = con.execute("SELECT * FROM crawl_jobs WHERE id=?", (job_id,)).fetchone()
+    if not job:
+        return {"error": "مهمة تعلم غير موجودة"}
+    path = [dict(r) for r in con.execute(
+        "SELECT url,depth,parent_url,status,title,summary,learned FROM crawl_queue WHERE job_id=? "
+        "AND status IN ('done','failed') ORDER BY depth,id", (job_id,))]
+    queued = con.execute("SELECT COUNT(*) c, MIN(depth) d FROM crawl_queue WHERE job_id=? AND status='queued'",
+                         (job_id,)).fetchone()
+    jd = dict(job)
+    jd["pages_per_min"] = round(jd.get("batch_pages", 0) * 60000 / jd["batch_ms"], 1) if jd.get("batch_ms") else 0
+    jd["kb_learned"] = round(jd.get("bytes_learned", 0) / 1024, 1)
+    return {"ok": True, "job": jd, "path": path,
+            "queued": queued["c"], "next_depth": queued["d"],
+            "ask_deeper": job["status"] == "awaiting",
+            "prompt": "هل تريده أن يتعمق أكثر؟" if job["status"] == "awaiting" else ""}
+
+def process_crawl_batch(con, job_id):
+    """One bounded batch, fetched in parallel: up to CRAWL_BATCH pages at the
+    shallowest queued depth, learning facts + Q&A pairs instantly from each,
+    then pause and ask the owner whether to go deeper. Speed is measured and
+    shown honestly (pages/min, items, KB) — no invented throughput."""
+    settings = get_settings(con)
+    if not settings.get("learn_links", True) or not settings.get("read_pages", True):
+        con.execute("UPDATE crawl_jobs SET status='stopped', note=?, updated_at=? WHERE id=?",
+                    ("مفتاح التعلم من الروابط أو قراءة الصفحات مقفل من إعدادات المالك.", now(), job_id))
+        con.commit(); return crawl_state(con, job_id)
+    row = con.execute("SELECT MIN(depth) d FROM crawl_queue WHERE job_id=? AND status='queued'",
+                      (job_id,)).fetchone()
+    if row["d"] is None:
+        con.execute("UPDATE crawl_jobs SET status='done', updated_at=? WHERE id=?", (now(), job_id))
+        con.commit(); return crawl_state(con, job_id)
+    depth = row["d"]
+    batch = con.execute("SELECT * FROM crawl_queue WHERE job_id=? AND status='queued' AND depth=? ORDER BY id LIMIT ?",
+                        (job_id, depth, CRAWL_BATCH)).fetchall()
+    def fetch_one(item):
+        try:
+            page = fetch(item["url"], timeout=12)
+            return item, page, None
+        except Exception as e:
+            return item, None, e
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=min(8, len(batch))) as pool:
+        results = list(pool.map(fetch_one, batch))
+    for item, page, err in results:
+        url = item["url"]
+        try:
+            if err: raise err
+            title, text = _page_title(page, url), _page_text(page)
+            if len(text) < 80:
+                raise ValueError("محتوى قليل، غالبًا الصفحة تحتاج جافاسكربت")
+            learned = qa = 0
+            if settings.get("auto_learn", True):
+                learned = _learn_facts(con, text, url)
+                qa = learn_qa(con, extract_qa(page, text), url)
+            summary = summarize(text, 2)[:300]
+            con.execute("UPDATE crawl_queue SET status='done', title=?, summary=?, learned=? WHERE id=?",
+                        (title, summary, learned + qa, item["id"]))
+            _queue_links(con, job_id, _extract_links(page, url), depth + 1, url)
+            con.execute("UPDATE crawl_jobs SET visited=visited+1, learned=learned+?, qa_learned=qa_learned+?, "
+                        "bytes_learned=bytes_learned+?, depth_reached=MAX(depth_reached,?), updated_at=? WHERE id=?",
+                        (learned + qa, qa, len(page.encode("utf-8", "ignore")), depth, now(), job_id))
+        except Exception as e:
+            con.execute("UPDATE crawl_queue SET status='failed', title=?, summary=? WHERE id=?",
+                        (urllib.parse.urlparse(url).netloc, f"ما قدرت أقرأها: {e}", item["id"]))
+            con.execute("UPDATE crawl_jobs SET visited=visited+1, depth_reached=MAX(depth_reached,?), updated_at=? WHERE id=?",
+                        (depth, now(), job_id))
+        con.commit()
+    elapsed_ms = max(1, int((time.time() - t0) * 1000))
+    con.execute("UPDATE crawl_jobs SET batch_pages=?, batch_ms=? WHERE id=?", (len(batch), elapsed_ms, job_id))
+    remaining = con.execute("SELECT COUNT(*) c FROM crawl_queue WHERE job_id=? AND status='queued'",
+                            (job_id,)).fetchone()["c"]
+    con.execute("UPDATE crawl_jobs SET status=?, updated_at=? WHERE id=?",
+                ("awaiting" if remaining else "done", now(), job_id))
+    con.commit()
+    return crawl_state(con, job_id)
+
+def start_crawl(con, seed_input, kind="owner"):
+    seed_input = (seed_input or "").strip()
+    if not seed_input:
+        return {"error": "أرسل رابط موقع أو موضوعًا أبحث عنه في كل مكان."}
+    if any(h in seed_input.lower() for h in HARMFUL):
+        return {"error": "ما بقدر أتعلم من طلب ضار يا وائل. الحد الثابت: صفحات عامة بس، بدون تجاوز تسجيل دخول."}
+    settings = get_settings(con)
+    if not settings.get("learn_links", True):
+        return {"error": "التعلم من الروابط مقفل من إعداداتك يا وائل. افتح مفتاح «التعلم من الروابط»."}
+    m = re.search(r"https?://\S+", seed_input)
+    seeds = []
+    if m:
+        u = _norm_url(m.group(0))
+        if u: seeds = [(u, "رابط أرسله المالك")]
+    else:
+        if not settings.get("search", True):
+            return {"error": "بحث الويب مقفل من إعداداتك يا وائل، فما بقدر أبحث عن الموضوع. افتح مفتاح «بحث الويب» أو أرسل رابطًا مباشرًا."}
+        seeds = [(r["url"], "نتيجة بحث: " + r["title"]) for r in web_search(seed_input, 5) if _norm_url(r["url"])]
+        if not seeds:
+            return {"error": "بحثت في المصادر العامة وما لقيت نتائج للموضوع ده هسي. جرّب صياغة تانية أو أرسل رابطًا."}
+    cur = con.execute("INSERT INTO crawl_jobs(seed,kind,status,created_at,updated_at) VALUES(?,?,'running',?,?)",
+                      (seed_input[:300], kind, now(), now()))
+    job_id = cur.lastrowid
+    for url, parent in seeds:
+        con.execute("INSERT OR IGNORE INTO crawl_queue(job_id,url,depth,parent_url,created_at) VALUES(?,?,0,?,?)",
+                    (job_id, url, parent, now()))
+    con.commit()
+    return process_crawl_batch(con, job_id)
+
+def deepen_crawl(con, job_id, deeper):
+    job = con.execute("SELECT * FROM crawl_jobs WHERE id=?", (job_id,)).fetchone()
+    if not job:
+        return {"error": "مهمة تعلم غير موجودة"}
+    if not deeper:
+        con.execute("UPDATE crawl_jobs SET status='stopped', note=?, updated_at=? WHERE id=?",
+                    ("المالك قال لا، وقفنا هنا. القائمة محفوظة وتقدر تكمل لاحقًا.", now(), job_id))
+        con.commit(); return crawl_state(con, job_id)
+    con.execute("UPDATE crawl_jobs SET status='running', updated_at=? WHERE id=?", (now(), job_id))
+    con.commit()
+    return process_crawl_batch(con, job_id)
+
+def autonomous_learn(con):
+    """Pick a topic itself from memory gaps, search everywhere, start learning."""
+    settings = get_settings(con)
+    if not settings.get("auto_learn", True):
+        return {"error": "التعلم التلقائي مقفل من إعداداتك يا وائل. افتح مفتاح «التعلم التلقائي»."}
+    facts_text = " ".join(r["text"] for r in con.execute("SELECT text FROM facts"))
+    scored = sorted(AUTO_TOPICS, key=lambda t: sum(facts_text.count(w) for w in t.split() if len(w) > 3))
+    topic = scored[0]
+    result = start_crawl(con, topic, kind="auto")
+    if result.get("ok"):
+        result["auto_topic"] = topic
+        result["why"] = f"اخترت بنفسي موضوع «{topic}» لأنه الأقل في ذاكرتي، وبحثت عنه في كل مكان وبدأت أتعلم من النتائج."
+        con.execute("INSERT INTO lessons(text,source,created_at) VALUES(?,?,?)",
+                    (f"تعلمت تلقائيًا: اخترت موضوع «{topic}» لفجوة في الذاكرة وبدأت بحثًا عميقًا فيه.", "auto", now()))
+        con.commit()
+    return result
+
+def crawl_jobs_state(con):
+    out = []
+    for job in con.execute("SELECT * FROM crawl_jobs ORDER BY id DESC LIMIT 5"):
+        out.append(crawl_state(con, job["id"]))
+    return out
+
 
 UI = r"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -471,6 +887,9 @@ a{color:#7db4ff}.switch{width:54px;height:30px;flex:none;accent-color:var(--acce
 .filebtns{display:flex;gap:6px;margin-top:8px}
 .filebtns button,.filebtns a{flex:1}
 .filebtns button{width:100%;margin:0;padding:8px 4px;font-size:13px}
+.pathnode{border-inline-start:3px solid var(--accent2);margin:6px 0;padding:8px 10px;background:var(--panel);border-radius:0 12px 12px 0;white-space:normal}
+.pathnode .pt{font-weight:700}.pathnode .pu{direction:ltr;unicode-bidi:embed;font-size:11px;color:#7db4ff;word-break:break-all}
+.promptcard{border:2px solid var(--accent);text-align:center}.promptcard h3{font-size:20px}
 nav.tabs{position:fixed;bottom:0;right:0;left:0;background:rgba(10,18,38,.97);border-top:2px solid var(--accent2);display:flex;z-index:10;padding-bottom:env(safe-area-inset-bottom)}
 nav.tabs button{flex:1;background:none;border:0;color:var(--muted);padding:10px 2px 8px;font-size:12px;cursor:pointer}
 nav.tabs button .ic{display:block;font-size:20px;margin-bottom:2px}
@@ -486,7 +905,7 @@ nav.tabs button.on{color:var(--accent);font-weight:800}
 <div class="status"><b id="st-online">● شغال</b><br><span id="st-counts">…</span></div></div></header>
 <main>
 <section id="chat" class="on">
-<div class="stats" id="dash"></div>
+<div class="stats" id="dash"></div><div id="brainmode"></div>
 <textarea id="task" rows="3" placeholder="اكتب طلبك يا وائل… مثال: احسب 125*8 · ترجم: صباح الخير · 5 km mile · لخص: …"></textarea>
 <button class="act" id="runbtn" onclick="runTask()">نفّذ</button><div id="out"></div>
 <h3>سجل المهام</h3><input id="taskq" placeholder="ابحث في المهام…" oninput="render()"><div id="tasks"></div></section>
@@ -496,7 +915,15 @@ nav.tabs button.on{color:var(--accent);font-weight:800}
 <input id="fact" placeholder="علّم الوكيل حقيقة جديدة…"><button class="act" onclick="addFact()">علّمه</button>
 <input id="memq" placeholder="ابحث في الذاكرة (حقائق، دروس، ملاحظات)…" oninput="render()">
 <h3>الحقائق</h3><div id="facts"></div><h3>الدروس</h3><div id="lessons"></div>
-<h3>الملاحظات</h3><div id="notes"></div></section>
+<h3>أسئلة وأجوبة اتعلمتها</h3><div id="qalist"></div><h3>الملاحظات</h3><div id="notes"></div></section>
+<section id="learn">
+<div class="card"><h3>🕸️ التعلم العميق — يبحث في كل مكان ويتعمق</h3>
+أرسل رابط موقع أو أي موضوع: لو موضوع، ببحث عنه في كل مكان أول، وبعدها أدخل الروابط مستوى ورا مستوى وأتعلم من كل صفحة عامة، وأرسم ليك <b>خط التعلم</b> من موقع لموقع. بعد كل مستوى بسألك: <b>هل تريده أن يتعمق أكثر؟</b> قول نعم أكمل أعمق، أو لا أوقف. القائمة محفوظة وتكمل حتى لو قفلت الموقع. صفحات عامة بس، بدون تجاوز تسجيل دخول.</div>
+<input id="crawlinput" placeholder="رابط موقع https://… أو موضوع أبحث عنه وأتعلم منه">
+<button class="act" id="crawlbtn" onclick="startCrawl()">ابحث وتعلّم وتعمّق</button>
+<button class="alt" id="autobtn" onclick="autoLearn()">🤖 تعلّم بنفسك تلقائيًا</button>
+<div id="crawlout"></div>
+<h3>خط التعلم</h3><div id="crawlpath"></div></section>
 <section id="files">
 <div class="card">من هنا تعدّل أي شيء من داخل نفس الموقع يا وائل: <b>ملفات النظام</b> كلها (server.py وإعدادات الاستضافة وseed_files) و<b>ملفاتك</b> الانت ضفتها. افتح أي ملف وعدّلو واحفظ، أو أعد تسميتو، أو احذفو، أو نزّلو. قبل أي كتابة فوق ملف بتتعمل نسخة احتياطية تلقائيًا وتقدر تسترجعها من تحت.<br>
 <span class="small">ملحوظة صريحة: تعديل server.py بيشتغل بعد إعادة تشغيل/نشر الخدمة على الاستضافة، وباقي الملفات أثرها فوري. ملفات الإقلاع الحرجة حذفها أو إعادة تسميتها بيطلب تأكيد صريح منك.</span></div>
@@ -513,7 +940,19 @@ nav.tabs button.on{color:var(--accent);font-weight:800}
 <div id="editor"></div>
 <h3>النسخ الاحتياطية</h3><div id="backuplist"></div>
 <h3>سجل الملفات</h3><div id="filelog"></div></section>
-<section id="settings"><div id="setlist"></div>
+<section id="settings">
+<div class="card"><h3>🧠 اربط عقل ذكاء — عشان أبقى قوي جدًا</h3>
+<div id="llmstatus" class="small"></div>
+الخطوات بيدك: ١) اختر مزوّدًا تحت (الطبقات المجانية محتاجة مفتاحك المجاني انت من موقع المزوّد). ٢) الصق مفتاحك هنا داخل إعدادات موقعك بس — ما ترسلو في أي محادثة. ٣) اضغط حفظ. المفتاح بيتحفظ في قاعدة بيانات خادمك، وما بيظهر تاني أبدًا ولا بيتسجل في السجلات.
+<div class="small">تنبيه صريح: موقعك رابطه عام، فما تشارك الرابط بعد ربط المفتاح لأنو أي زول يفتح الرابط يقدر يستعمل الموقع وإعداداته.</div>
+<div id="llmpresets"></div>
+<input id="llmbase" placeholder="رابط العقل https://…/v1">
+<input id="llmmodel" placeholder="اسم النموذج">
+<input id="llmkey" type="password" placeholder="مفتاحك (بيتحفظ وما بيظهر تاني)" autocomplete="off">
+<button class="act" onclick="saveLlm()">احفظ واربط العقل</button>
+<button class="alt" onclick="clearLlmKey()">امسح المفتاح</button>
+<div id="llmmsg" class="small"></div></div>
+<div id="setlist"></div>
 <div class="card">الحد الثابت الما بيتلغي من الإعدادات: لا تجاوز تسجيل دخول، لا تنفيذ ضار أو غير قانوني، ولا كلمات سر أو رموز تحقق في المحادثة. غير كده المفاتيح كلها بيدك تفتحها وتقفلها.</div>
 <h3>سجل تغييرات الإعدادات</h3><div id="setlog"></div></section>
 </main>
@@ -521,6 +960,7 @@ nav.tabs button.on{color:var(--accent);font-weight:800}
 <button data-t="chat" class="on"><span class="ic">💬</span>المحادثة</button>
 <button data-t="tools"><span class="ic">🧰</span>الأدوات</button>
 <button data-t="memory"><span class="ic">🧠</span>الذاكرة</button>
+<button data-t="learn"><span class="ic">🕸️</span>التعلم</button>
 <button data-t="files"><span class="ic">📁</span>الملفات</button>
 <button data-t="settings"><span class="ic">⚙️</span>الإعدادات</button>
 </nav><div id="toast"></div><script>
@@ -556,6 +996,7 @@ function render(){if(!S)return;const s=S;
  const mq=$('memq').value.trim();
  $('facts').innerHTML=s.facts.filter(f=>match(mq,f.text)).map(f=>`<div class="card">${esc(f.text)} <span class="small">(${esc(f.source)})</span></div>`).join('')||empty('ما في حقائق مطابقة.');
  $('lessons').innerHTML=s.lessons.filter(f=>match(mq,f.text)).map(f=>`<div class="card">${esc(f.text)}</div>`).join('')||empty('ما في دروس مطابقة.');
+ $('qalist').innerHTML=(s.qa||[]).filter(q=>match(mq,q.question,q.answer)).map(q=>`<div class="card"><b>س: ${esc(q.question)}</b>\nج: ${esc(q.answer)} <span class="small">(${esc(q.source)})</span></div>`).join('')||empty('لسه ما اتعلمت أسئلة وأجوبة؛ روح قسم التعلم وخليني أدخل مواقع.');
  $('notes').innerHTML=s.notes.filter(f=>match(mq,f.text)).map(f=>`<div class="card">${esc(f.text)}</div>`).join('')||empty('ما في ملاحظات.');
  const fq=$('fileq').value.trim();
  const frow=f=>`<div class="card filecard"><div class="filetop"><b>${esc(f.path)}</b>${f.critical?' <span class="badge bad">إقلاع حرج</span>':''}</div>
@@ -568,6 +1009,8 @@ function render(){if(!S)return;const s=S;
  $('backuplist').innerHTML=(s.backups||[]).map(b=>`<div class="card filecard"><div class="filetop"><b>${esc(b.file_id)}</b></div><div class="filemeta">${b.size} بايت · ${fmtDate(b.created_at)}</div><div class="filebtns">
  <button class="alt" onclick="restoreBackup('${esc(b.backup)}')">استرجع</button></div></div>`).join('')||empty('لسه ما في نسخ احتياطية؛ بتتعمل تلقائيًا قبل أي تعديل أو حذف.');
  $('filelog').innerHTML=s.file_log.map(l=>`<div class="card">${esc(l.change)} <span class="small">${fmtDate(l.created_at)}</span></div>`).join('')||empty('سجل الملفات فاضي.');
+ renderCrawl(s.crawls||[]); renderLlm(s.llm||{});
+
  $('setlist').innerHTML=Object.entries(s.setting_labels).map(([k,label])=>`<div class="card row"><span>${esc(label)}</span>
  <input type="checkbox" class="switch" ${s.settings[k]?'checked':''} onchange="toggleSet('${k}',this.checked)"></div>`).join('');
  $('setlog').innerHTML=s.settings_log.map(l=>`<div class="card">${esc(l.change)} <span class="small">${fmtDate(l.created_at)}</span></div>`).join('')||empty('ما غيرت أي إعداد لسه.');}
@@ -616,6 +1059,66 @@ async function restoreBackup(backup){
  $('filemsg').textContent=r.message||r.error||'';toast(r.message||r.error||'');load();}
 async function toggleSet(k,v){await api('/api/settings','POST',{key:k,value:v});
  toast(v?'اتفتح المفتاح بيدك':'اتقفل المفتاح بيدك');load();}
+function crawlCard(c){
+ if(!c||!c.job)return '';
+ const j=c.job;
+ const statusAr={awaiting:'منتظر قرارك',done:'خلص',stopped:'واقف',running:'بيتعلم'}[j.status]||j.status;
+ let h=`<div class="card"><b>${esc(j.seed)}</b> <span class="badge">${j.kind==='auto'?'تعلم تلقائي':'بطلبك'}</span>
+ <span class="badge ${j.status==='awaiting'?'ok':''}">${statusAr}</span>
+ <div class="small">زار ${j.visited} صفحة · وصل عمق ${j.depth_reached} · اتعلم ${j.learned} عنصر (منها ${j.qa_learned||0} سؤال وجواب) · في الانتظار ${c.queued} رابط</div><div class="small">⚡ سرعة التعلم: ${j.pages_per_min||0} صفحة/دقيقة · ${j.kb_learned||0} KB اتعلمها · جلب متوازي لحد 8 صفحات مع بعض${c.next_depth!=null?' (المستوى الجاي عمق '+c.next_depth+')':''}</div>
+ ${j.note?`<div class="small">${esc(j.note)}</div>`:''}</div>`;
+ if(c.ask_deeper){
+  h+=`<div class="card promptcard"><h3>هل تريده أن يتعمق أكثر؟</h3>
+  <div class="small">خلصت مستوى، وفي ${c.queued} رابط منتظر في العمق الجاي.</div>
+  <button class="act" onclick="deepen(${j.id},true)">نعم، تعمّق أكثر</button>
+  <button class="alt" onclick="deepen(${j.id},false)">لا، وقّف هنا</button></div>`;
+ } else if(j.status==='stopped'&&c.queued>0){
+  h+=`<div class="card promptcard"><h3>هل تريده أن يتعمق أكثر؟</h3>
+  <button class="act" onclick="deepen(${j.id},true)">نعم، كمّل وتعمّق</button></div>`;
+ }
+ h+=(c.path||[]).map(n=>`<div class="pathnode" style="margin-inline-start:${Math.min(n.depth,6)*18}px">
+  <span class="badge">عمق ${n.depth}</span> <span class="pt">${esc(n.title||'')}</span>
+  ${n.learned?`<span class="badge ok">اتعلم ${n.learned}</span>`:''}
+  ${n.status==='failed'?'<span class="badge bad">ما اتقرت</span>':''}
+  <div class="pu">${esc(n.url)}</div>
+  ${n.parent_url?`<div class="small">جيت من: ${esc(String(n.parent_url).slice(0,90))}</div>`:''}
+  ${n.summary?`<div class="small">${esc(n.summary)}</div>`:''}</div>`).join('');
+ return h;
+}
+function renderCrawl(crawls){
+ $('crawlpath').innerHTML=crawls.length?crawls.map(crawlCard).join(''):empty('لسه ما بدأ تعلم عميق. أرسل رابطًا أو موضوعًا فوق، أو اضغط «تعلّم بنفسك تلقائيًا».');
+}
+async function crawlCall(path,body,btn){
+ btn.disabled=true;$('crawlout').innerHTML='<div class="card"><span class="spin"></span> بيبحث وبيتعلم وبيتعمق…</div>';
+ try{const r=await api(path,'POST',body);
+  if(r.error){$('crawlout').innerHTML=`<div class="card">${esc(r.error)}</div>`;toast(r.error);}
+  else{$('crawlout').innerHTML=(r.why?`<div class="card">${esc(r.why)}</div>`:'')+crawlCard(r);
+   toast(r.ask_deeper?'خلص مستوى — هل يتعمق أكثر؟':'تم');}
+ }finally{btn.disabled=false;load();}
+}
+async function startCrawl(){const t=$('crawlinput').value.trim();if(!t)return toast('أرسل رابطًا أو موضوعًا أول');
+ crawlCall('/api/crawl/start',{input:t},$('crawlbtn'));}
+async function autoLearn(){crawlCall('/api/crawl/auto',{},$('autobtn'));}
+async function deepen(id,yes){crawlCall('/api/crawl/deepen',{job_id:id,deeper:yes},event.target);}
+
+function renderLlm(llm){
+ $('brainmode').innerHTML=llm.connected
+  ?`<div class="card"><span class="badge ok">🧠 عقل ذكاء مربوط</span> <span class="small">النموذج: ${esc(llm.model)} · بجاوب بالذاكرة والمصادر</span></div>`
+  :`<div class="card"><span class="badge">وضع القواعد</span> <span class="small">لسه ما ربطت عقل ذكاء، فأنا أضعف من النسخة الداخلية. روح الإعدادات و«اربط عقل ذكاء» بمفتاحك المجاني عشان أبقى قوي جدًا.</span></div>`;
+ $('llmstatus').textContent=llm.connected?`مربوط هسي بالنموذج ${llm.model} والمفتاح محفوظ (ما بيظهر).`
+  :(llm.key_saved?'المفتاح محفوظ، ناقص الرابط أو النموذج.':'لسه ما في عقل مربوط.');
+ if(document.activeElement!==$('llmbase'))$('llmbase').value=llm.base_url||'';
+ if(document.activeElement!==$('llmmodel'))$('llmmodel').value=llm.model||'';
+ $('llmpresets').innerHTML=Object.values(llm.presets||{}).map(pr=>
+  `<button class="alt" onclick="llmPreset('${esc(pr.base_url)}','${esc(pr.model)}')">${esc(pr.label)}</button>`).join('');
+}
+function llmPreset(base,model){$('llmbase').value=base;$('llmmodel').value=model;toast('اتملت بيانات المزوّد، الصق مفتاحك واضغط حفظ');}
+async function saveLlm(){
+ const r=await api('/api/llm','POST',{base_url:$('llmbase').value,model:$('llmmodel').value,api_key:$('llmkey').value});
+ $('llmkey').value='';$('llmmsg').textContent=r.message||r.error||'';toast(r.message||r.error||'');load();}
+async function clearLlmKey(){if(!confirm('تمسح مفتاح عقل الذكاء من الخادم؟'))return;
+ const r=await api('/api/llm','POST',{clear_key:true});$('llmmsg').textContent=r.message||'';load();}
+
 load();
 </script></body></html>"""
 
@@ -653,7 +1156,9 @@ class Handler(BaseHTTPRequestHandler):
                     "settings_log": rows("SELECT * FROM settings_log ORDER BY id DESC LIMIT 50"),
                     "skills": skills, "tool_log": tool_log,
                     "files": list_files(), "backups": list_backups(),
-                    "file_log": rows("SELECT * FROM file_log ORDER BY id DESC LIMIT 50")})
+                    "file_log": rows("SELECT * FROM file_log ORDER BY id DESC LIMIT 50"),
+                    "crawls": crawl_jobs_state(con), "llm": llm_state(con),
+                    "qa": rows("SELECT * FROM qa_pairs ORDER BY id DESC LIMIT 50")})
             elif u.path == "/api/files/view":
                 p, group, rel = resolve_file_id(q.get("id", [""])[0], q.get("name", [""])[0])
                 if not p.is_file(): raise ValueError("الملف غير موجود")
@@ -686,6 +1191,14 @@ class Handler(BaseHTTPRequestHandler):
                                     "status": "blocked", "score": 0, "sources": [], "tool": name})
                 else:
                     self.send_json(execute_tool(con, name, text))
+            elif self.path == "/api/llm":
+                self.send_json(save_llm(con, data))
+            elif self.path == "/api/crawl/start":
+                self.send_json(start_crawl(con, str(data.get("input", ""))))
+            elif self.path == "/api/crawl/deepen":
+                self.send_json(deepen_crawl(con, int(data.get("job_id", 0)), bool(data.get("deeper"))))
+            elif self.path == "/api/crawl/auto":
+                self.send_json(autonomous_learn(con))
             elif self.path == "/api/fact":
                 con.execute("INSERT INTO facts(text,source,created_at) VALUES(?,?,?)",
                             (str(data["text"]).strip(), "علّمني المالك", now())); con.commit()
