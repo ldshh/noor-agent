@@ -465,14 +465,14 @@ UI = r"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <style>
 :root{--bg:#070d1d;--panel:#101a33;--panel2:#16223f;--gold:#e8c84a;--gold2:#c9a227;--text:#f5edd2;--muted:#a9b4d0;--line:#26355e;--ok:#3ecf8e;--bad:#ff7a7a}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:radial-gradient(1200px 500px at 50% -100px,#1a2a52,var(--bg));color:var(--text);padding-bottom:86px}
-header{padding:16px 16px 12px;background:linear-gradient(180deg,#131f3d,#0d1730);border-bottom:2px solid var(--gold2);position:sticky;top:0;z-index:5}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:radial-gradient(1200px 500px at 50% -100px,#1a2a52,var(--bg));color:var(--text);padding-bottom:120px}
+header{padding:10px 12px 8px;background:linear-gradient(180deg,#131f3d,#0d1730);border-bottom:2px solid var(--gold2);position:sticky;top:0;z-index:5}
 .brand{display:flex;align-items:center;gap:12px;max-width:860px;margin:auto}
-.logo{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,var(--gold),#8a6d14);display:flex;align-items:center;justify-content:center;font-size:24px;color:#14100a;font-weight:900;flex:none}
-h1{margin:0;font-size:21px;color:var(--gold)} .sub{color:var(--muted);font-size:13px}
+.logo{width:38px;height:38px;border-radius:14px;background:linear-gradient(135deg,var(--gold),#8a6d14);display:flex;align-items:center;justify-content:center;font-size:24px;color:#14100a;font-weight:900;flex:none}
+h1{margin:0;font-size:17px;white-space:nowrap;color:var(--gold)} .sub{color:var(--muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .status{margin-inline-start:auto;text-align:center;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:6px 12px;font-size:12px;color:var(--muted)}
 .status b{color:var(--ok);font-size:14px}
-main{padding:14px;max-width:860px;margin:auto}
+main{padding:12px 12px 30px;max-width:860px;margin:auto}
 section{display:none;animation:fade .18s ease}section.on{display:block}
 @keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1}}
 .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:13px;margin:10px 0;white-space:pre-wrap;word-break:break-word;box-shadow:0 4px 18px rgba(0,0,0,.25)}
@@ -491,6 +491,13 @@ a{color:#7db4ff}.switch{width:54px;height:30px;flex:none;accent-color:var(--gold
 .stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px;text-align:center}
 .stat b{display:block;font-size:20px;color:var(--gold)}.stat span{font-size:12px;color:var(--muted)}
 .empty{text-align:center;color:var(--muted);padding:22px 10px}
+.filecard{padding:10px 12px;margin:8px 0;white-space:normal}
+.filetop{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.filetop b{direction:ltr;unicode-bidi:embed;font-size:15px;word-break:break-all}
+.filemeta{color:var(--muted);font-size:12px}
+.filebtns{display:flex;gap:6px;margin-top:8px}
+.filebtns button,.filebtns a{flex:1}
+.filebtns button{width:100%;margin:0;padding:8px 4px;font-size:13px}
 nav.tabs{position:fixed;bottom:0;right:0;left:0;background:rgba(10,18,38,.97);border-top:2px solid var(--gold2);display:flex;z-index:10;padding-bottom:env(safe-area-inset-bottom)}
 nav.tabs button{flex:1;background:none;border:0;color:var(--muted);padding:10px 2px 8px;font-size:12px;cursor:pointer}
 nav.tabs button .ic{display:block;font-size:20px;margin-bottom:2px}
@@ -551,6 +558,9 @@ document.querySelectorAll('nav.tabs button').forEach(b=>b.onclick=()=>{
  window.scrollTo({top:0,behavior:'smooth'});});
 async function api(path,method='GET',body){const r=await fetch(path,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});return r.json();}
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+const MONTHS=['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
+function fmtDate(v){if(!v)return '';const d=new Date(v);if(isNaN(d))return String(v).slice(0,10);
+ return d.getDate()+' '+MONTHS[d.getMonth()]+' '+d.getFullYear();}
 let toastTimer;function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');
  clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),2600);}
 const match=(q,...fields)=>!q||fields.join(' ').toLowerCase().includes(q.toLowerCase());
@@ -562,31 +572,32 @@ function render(){if(!S)return;const s=S;
  $('dash').innerHTML=[[s.tasks.length,'مهمة'],[s.facts.length+s.lessons.length,'ذاكرة'],[nfiles,'ملف داخل النظام'],[uses?Math.round(wins/uses*100)+'%':'—','نجاح الأدوات']]
   .map(([v,l])=>`<div class="stat"><b>${v}</b><span>${l}</span></div>`).join('');
  const tq=$('taskq').value.trim();
- $('tasks').innerHTML=s.tasks.filter(t=>match(tq,t.request,t.answer)).map(t=>`<div class="card"><b>${esc(t.request)}</b>\n${esc(t.answer)}\n<span class="badge ${t.status==='blocked'?'bad':'ok'}">${esc(t.status)} · ${t.score}/100</span> <span class="small">${esc(t.created_at)}</span></div>`).join('')||empty('لسه ما في مهام مطابقة.');
+ $('tasks').innerHTML=s.tasks.filter(t=>match(tq,t.request,t.answer)).map(t=>`<div class="card"><b>${esc(t.request)}</b>\n${esc(t.answer)}\n<span class="badge ${t.status==='blocked'?'bad':'ok'}">${esc(t.status)} · ${t.score}/100</span> <span class="small">${fmtDate(t.created_at)}</span></div>`).join('')||empty('لسه ما في مهام مطابقة.');
  $('toolgrid').innerHTML=s.skills.map(k=>`<div class="card tool"><h3>${esc(k.label)}</h3>
   <div class="small">${esc(k.descr)}</div>
   <div style="margin:6px 0"><span class="badge">استُخدمت ${k.uses}</span> <span class="badge ok">نجحت ${k.wins}</span>
-  ${k.last_used_at?`<span class="badge">آخر مرة ${esc(k.last_used_at.slice(0,16).replace('T',' '))}</span>`:''}</div>
+  ${k.last_used_at?`<span class="badge">آخر مرة ${fmtDate(k.last_used_at)}</span>`:''}</div>
   <textarea id="tool-${k.name}" rows="2" placeholder="${esc(k.hint||'')}"></textarea>
   <button class="act" onclick="runTool('${k.name}')">شغّل</button><div id="toolout-${k.name}"></div></div>`).join('');
- $('toollog').innerHTML=s.tool_log.map(l=>`<div class="card"><span class="badge ${l.ok?'ok':'bad'}">${l.ok?'نجح':'ما نجح'}</span> <b>${esc(l.label||l.tool)}</b> <span class="small">${esc(l.detail)} · ${esc(l.created_at)}</span></div>`).join('')||empty('لسه ما اتنفذت أدوات.');
+ $('toollog').innerHTML=s.tool_log.map(l=>`<div class="card"><span class="badge ${l.ok?'ok':'bad'}">${l.ok?'نجح':'ما نجح'}</span> <b>${esc(l.label||l.tool)}</b> <span class="small">${esc(l.detail)} · ${fmtDate(l.created_at)}</span></div>`).join('')||empty('لسه ما اتنفذت أدوات.');
  const mq=$('memq').value.trim();
  $('facts').innerHTML=s.facts.filter(f=>match(mq,f.text)).map(f=>`<div class="card">${esc(f.text)} <span class="small">(${esc(f.source)})</span></div>`).join('')||empty('ما في حقائق مطابقة.');
  $('lessons').innerHTML=s.lessons.filter(f=>match(mq,f.text)).map(f=>`<div class="card">${esc(f.text)}</div>`).join('')||empty('ما في دروس مطابقة.');
  $('notes').innerHTML=s.notes.filter(f=>match(mq,f.text)).map(f=>`<div class="card">${esc(f.text)}</div>`).join('')||empty('ما في ملاحظات.');
  const fq=$('fileq').value.trim();
- const frow=f=>`<div class="card row"><span><b>${esc(f.path)}</b>${f.critical?' <span class="badge bad">إقلاع حرج</span>':''} <span class="small">${f.size} بايت · ${esc(f.updated_at)}</span></span>
- <span><button class="alt" onclick="openFile('${esc(f.id)}')">افتح وعدّل</button>
+ const frow=f=>`<div class="card filecard"><div class="filetop"><b>${esc(f.path)}</b>${f.critical?' <span class="badge bad">إقلاع حرج</span>':''}</div>
+ <div class="filemeta">${f.size} بايت · ${fmtDate(f.updated_at)}</div>
+ <div class="filebtns"><button class="alt" onclick="openFile('${esc(f.id)}')">افتح وعدّل</button>
  <a href="/api/files/download?id=${encodeURIComponent(f.id)}"><button class="alt">نزّل</button></a>
- <button class="alt" onclick="delFile('${esc(f.id)}',${f.critical})">احذف</button></span></div>`;
+ <button class="alt" onclick="delFile('${esc(f.id)}',${f.critical})">احذف</button></div></div>`;
  $('sysfilelist').innerHTML=s.files.system.filter(f=>match(fq,f.path)).map(frow).join('')||empty('ما في ملفات نظام مطابقة.');
  $('filelist').innerHTML=s.files.mine.filter(f=>match(fq,f.path)).map(frow).join('')||empty('لسه ما ضفت ملفات من عندك، أو ما في مطابقة.');
- $('backuplist').innerHTML=(s.backups||[]).map(b=>`<div class="card row"><span><b>${esc(b.file_id)}</b> <span class="small">${b.size} بايت · ${esc(b.created_at)}</span></span>
- <button class="alt" onclick="restoreBackup('${esc(b.backup)}')">استرجع</button></div>`).join('')||empty('لسه ما في نسخ احتياطية؛ بتتعمل تلقائيًا قبل أي تعديل أو حذف.');
- $('filelog').innerHTML=s.file_log.map(l=>`<div class="card">${esc(l.change)} <span class="small">${esc(l.created_at)}</span></div>`).join('')||empty('سجل الملفات فاضي.');
+ $('backuplist').innerHTML=(s.backups||[]).map(b=>`<div class="card filecard"><div class="filetop"><b>${esc(b.file_id)}</b></div><div class="filemeta">${b.size} بايت · ${fmtDate(b.created_at)}</div><div class="filebtns">
+ <button class="alt" onclick="restoreBackup('${esc(b.backup)}')">استرجع</button></div></div>`).join('')||empty('لسه ما في نسخ احتياطية؛ بتتعمل تلقائيًا قبل أي تعديل أو حذف.');
+ $('filelog').innerHTML=s.file_log.map(l=>`<div class="card">${esc(l.change)} <span class="small">${fmtDate(l.created_at)}</span></div>`).join('')||empty('سجل الملفات فاضي.');
  $('setlist').innerHTML=Object.entries(s.setting_labels).map(([k,label])=>`<div class="card row"><span>${esc(label)}</span>
  <input type="checkbox" class="switch" ${s.settings[k]?'checked':''} onchange="toggleSet('${k}',this.checked)"></div>`).join('');
- $('setlog').innerHTML=s.settings_log.map(l=>`<div class="card">${esc(l.change)} <span class="small">${esc(l.created_at)}</span></div>`).join('')||empty('ما غيرت أي إعداد لسه.');}
+ $('setlog').innerHTML=s.settings_log.map(l=>`<div class="card">${esc(l.change)} <span class="small">${fmtDate(l.created_at)}</span></div>`).join('')||empty('ما غيرت أي إعداد لسه.');}
 async function load(){try{S=await api('/api/state');render();}
  catch(e){$('st-online').textContent='● منقطع';$('st-online').style.color='var(--bad)';toast('ما قدرت أوصل للخادم');}}
 async function runTask(){const t=$('task').value.trim();if(!t)return toast('اكتب طلبك أول');
