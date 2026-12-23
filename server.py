@@ -41,8 +41,7 @@ TOOLS = {
     "save_note": ("حفظ ملاحظة", "حفظ ملاحظة في الذاكرة", "save_notes", "نص الملاحظة…"),
     "summarize": ("تلخيص نص", "تلخيص استخراجي لأهم الجمل", "local_tools", "الصق النص الطويل…"),
     "translate": ("الترجمة", "ترجمة عربي ↔ إنجليزي عبر خدمة عامة (أفضل جهد)", "search", "النص المراد ترجمته…"),
-    "converter": ("المحوّل", "تحويل عملات ووحدات (مثال: 100 USD SAR أو 5 km mile)", "local_tools", "100 USD SAR"),
-    "gold_price": ("سعر الذهب", "سعر XAU من مصدر عام مع الوقت، أو فشل صريح", "search", "اكتب: سعر الذهب"),
+    "converter": ("المحوّل", "تحويل وحدات (مثال: 5 km mile أو 2 kg lb)", "local_tools", "5 km mile"),
     "datetime_tool": ("الوقت والعد التنازلي", "الوقت الآن، أو عد تنازلي لتاريخ مثل 2027-01-01", "local_tools", "2027-01-01 أو اتركه فارغًا"),
     "password_gen": ("مولّد كلمات السر", "كلمة سر قوية محليًا، تظهر مرة واحدة ولا تُحفظ أبدًا", "local_tools", "الطول (اختياري، مثال 20)"),
     "text_tools": ("أدوات النص", "عدّ الكلمات والحروف وتنظيف النص", "local_tools", "الصق النص…"),
@@ -303,41 +302,16 @@ UNITS = {  # to base unit
     "kg": ("mass", 1), "g": ("mass", 0.001), "lb": ("mass", 0.453592), "oz": ("mass", 0.0283495),
     "l": ("volume", 1), "ml": ("volume", 0.001), "gallon": ("volume", 3.78541),
 }
-FX_APPROX = {"USD": 1.0, "SAR": 3.75, "EUR": 0.92, "GBP": 0.79, "AED": 3.6725, "EGP": 48.0, "SDG": 600.0}
-
 def tool_converter(con, text, settings):
     m = re.search(r"([\d\.]+)\s*([A-Za-z]+)\s+(?:to\s+|إلى\s+)?([A-Za-z]+)", text)
     if not m:
-        return ("اكتب التحويل مثل: 100 USD SAR أو 5 km mile أو 2 kg lb.", False, [])
+        return ("اكتب التحويل مثل: 5 km mile أو 2 kg lb أو 3 l gallon.", False, [])
     amount, src, dst = float(m.group(1)), m.group(2), m.group(3)
     s, d = src.lower(), dst.lower()
     if s in UNITS and d in UNITS and UNITS[s][0] == UNITS[d][0]:
         result = amount * UNITS[s][1] / UNITS[d][1]
         return (f"{amount:g} {src} = {result:g} {dst}", True, [])
-    S, D = src.upper(), dst.upper()
-    if S in FX_APPROX and D in FX_APPROX:
-        # Live best-effort via Frankfurter (ECB), else labeled approximate offline rates.
-        try:
-            data = json.loads(fetch(f"https://api.frankfurter.app/latest?amount={amount}&from={S}&to={D}", timeout=10))
-            if D in (data.get("rates") or {}):
-                return (f"{amount:g} {S} = {data['rates'][D]:g} {D}\n(سعر حي من Frankfurter/ECB بتاريخ {data.get('date','')})",
-                        True, [{"title": "Frankfurter", "url": "https://api.frankfurter.app"}])
-        except Exception:
-            pass
-        result = amount / FX_APPROX[S] * FX_APPROX[D]
-        return (f"{amount:g} {S} ≈ {result:g} {D}\n(سعر تقريبي غير حي من جدول داخلي، ما تعتمد عليهو في قرار مالي)", True, [])
-    return (f"ما بعرف التحويل من {src} إلى {dst}. الوحدات المدعومة: km/mile/m/cm، kg/g/lb/oz، l/ml/gallon، وعملات USD/SAR/EUR/GBP/AED/EGP/SDG.", False, [])
-
-def tool_gold_price(con, text, settings):
-    try:
-        data = json.loads(fetch("https://api.gold-api.com/price/XAU", timeout=10))
-        price = data.get("price")
-        if price:
-            return (f"سعر الذهب XAU/USD: {price} دولار للأونصة\n(المصدر: gold-api.com، وقت الجلب {now()} UTC. سعر منصة التداول قد يختلف بالسبريد.)",
-                    True, [{"title": "gold-api.com", "url": "https://api.gold-api.com/price/XAU"}])
-    except Exception:
-        pass
-    return ("مصدر سعر الذهب العام ما رد هسي، فما حأديك رقم مخترع. جرّب بعد شوية أو شوف منصتك.", False, [])
+    return (f"ما بعرف التحويل من {src} إلى {dst}. الوحدات المدعومة: km/mile/m/cm، kg/g/lb/oz، l/ml/gallon.", False, [])
 
 def tool_datetime(con, text, settings):
     riyadh = datetime.now(timezone.utc) + timedelta(hours=3)
@@ -375,7 +349,7 @@ def tool_json(con, text, settings):
 TOOL_FUNCS = {
     "web_search": tool_web_search, "read_page": tool_read_page, "calculator": tool_calculator,
     "save_note": tool_save_note, "summarize": tool_summarize, "translate": tool_translate,
-    "converter": tool_converter, "gold_price": tool_gold_price, "datetime_tool": tool_datetime,
+    "converter": tool_converter, "datetime_tool": tool_datetime,
     "password_gen": tool_password_gen, "text_tools": tool_text_tools, "json_tool": tool_json,
 }
 
@@ -400,14 +374,13 @@ def execute_tool(con, name, text):
 def route_tool(text):
     low = text.lower()
     if re.search(r"https?://\S+", text): return "read_page"
-    if any(w in low for w in ("سعر الذهب", "gold price", "xau")): return "gold_price"
     if any(w in low for w in ("كلمة سر", "باسورد", "password")): return "password_gen"
     if text.startswith(("لخص", "لخّص", "تلخيص")): return "summarize"
     if text.startswith(("ترجم", "ترجمة")): return "translate"
     if text.startswith(("احفظ ملاحظة", "احفظ:", "note:")): return "save_note"
     if low.startswith("json") or text.strip().startswith(("{", "[")): return "json_tool"
     if re.search(r"[\d\.]+\s*[A-Za-z]{1,6}\s+(to\s+|إلى\s+)?[A-Za-z]{1,6}", text) and \
-       any(u in low for u in list(UNITS) + [c.lower() for c in FX_APPROX]): return "converter"
+       any(u in low for u in list(UNITS)): return "converter"
     if any(w in low for w in ("الوقت", "التاريخ", "عد تنازلي", "كم باقي")) or re.search(r"\d{4}-\d{2}-\d{2}", text):
         return "datetime_tool"
     if text.startswith(("عد", "عدّ", "نظف", "نظّف")): return "text_tools"
@@ -453,7 +426,7 @@ def run_task(con, text):
         score, status, sources = 40, "partial", []
     else:
         parts.append(result["answer"] if result else "ما لقيت نتائج.")
-        parts.append("جرّب أدواتي: «سعر الذهب»، «ترجم: …»، «لخص: …»، «100 USD SAR»، أو علّمني حقيقة في قسم الذاكرة.")
+        parts.append("جرّب أدواتي: «احسب 125*8»، «ترجم: …»، «لخص: …»، «5 km mile»، أو علّمني حقيقة في قسم الذاكرة.")
         score, status, sources = 40, "partial", []
     answer = "\n\n".join(parts)
     record_task(con, text, answer, status, score)
@@ -463,33 +436,33 @@ UI = r"""<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>وكيل نور — Noor Agent</title>
 <style>
-:root{--bg:#070d1d;--panel:#101a33;--panel2:#16223f;--gold:#e8c84a;--gold2:#c9a227;--text:#f5edd2;--muted:#a9b4d0;--line:#26355e;--ok:#3ecf8e;--bad:#ff7a7a}
+:root{--bg:#070d1d;--panel:#101a33;--panel2:#16223f;--accent:#e8c84a;--accent2:#c9a227;--text:#f5edd2;--muted:#a9b4d0;--line:#26355e;--ok:#3ecf8e;--bad:#ff7a7a}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:radial-gradient(1200px 500px at 50% -100px,#1a2a52,var(--bg));color:var(--text);padding-bottom:120px}
-header{padding:10px 12px 8px;background:linear-gradient(180deg,#131f3d,#0d1730);border-bottom:2px solid var(--gold2);position:sticky;top:0;z-index:5}
+header{padding:10px 12px 8px;background:linear-gradient(180deg,#131f3d,#0d1730);border-bottom:2px solid var(--accent2);position:sticky;top:0;z-index:5}
 .brand{display:flex;align-items:center;gap:12px;max-width:860px;margin:auto}
-.logo{width:38px;height:38px;border-radius:14px;background:linear-gradient(135deg,var(--gold),#8a6d14);display:flex;align-items:center;justify-content:center;font-size:24px;color:#14100a;font-weight:900;flex:none}
-h1{margin:0;font-size:17px;white-space:nowrap;color:var(--gold)} .sub{color:var(--muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.logo{width:38px;height:38px;border-radius:14px;background:linear-gradient(135deg,var(--accent),#8a6d14);display:flex;align-items:center;justify-content:center;font-size:24px;color:#14100a;font-weight:900;flex:none}
+h1{margin:0;font-size:17px;white-space:nowrap;color:var(--accent)} .sub{color:var(--muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .status{margin-inline-start:auto;text-align:center;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:6px 12px;font-size:12px;color:var(--muted)}
 .status b{color:var(--ok);font-size:14px}
 main{padding:12px 12px 30px;max-width:860px;margin:auto}
 section{display:none;animation:fade .18s ease}section.on{display:block}
 @keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1}}
 .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:13px;margin:10px 0;white-space:pre-wrap;word-break:break-word;box-shadow:0 4px 18px rgba(0,0,0,.25)}
-.card h3{margin:0 0 6px;color:var(--gold);font-size:16px}
+.card h3{margin:0 0 6px;color:var(--accent);font-size:16px}
 textarea,input,select{width:100%;padding:12px;border-radius:12px;border:1px solid var(--line);background:#0a1428;color:#fff;margin:6px 0;font-size:16px}
-textarea:focus,input:focus{outline:2px solid var(--gold2)}
-button.act{background:linear-gradient(180deg,var(--gold),var(--gold2));color:#14100a;border:0;border-radius:12px;padding:12px 20px;font-weight:800;margin:4px 2px;font-size:15px;cursor:pointer}
-button.alt{background:#1d2c52;color:var(--text);border:1px solid var(--gold2);border-radius:12px;padding:9px 13px;margin:4px 2px;cursor:pointer}
+textarea:focus,input:focus{outline:2px solid var(--accent2)}
+button.act{background:linear-gradient(180deg,var(--accent),var(--accent2));color:#14100a;border:0;border-radius:12px;padding:12px 20px;font-weight:800;margin:4px 2px;font-size:15px;cursor:pointer}
+button.alt{background:#1d2c52;color:var(--text);border:1px solid var(--accent2);border-radius:12px;padding:9px 13px;margin:4px 2px;cursor:pointer}
 button:disabled{opacity:.55}
 .row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 .small{color:var(--muted);font-size:13px}.badge{display:inline-block;background:#1d2c52;border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:12px;color:var(--muted)}
 .badge.ok{color:var(--ok);border-color:var(--ok)}.badge.bad{color:var(--bad);border-color:var(--bad)}
-a{color:#7db4ff}.switch{width:54px;height:30px;flex:none;accent-color:var(--gold2)}
+a{color:#7db4ff}.switch{width:54px;height:30px;flex:none;accent-color:var(--accent2)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}
 .tool textarea{rows:2}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:10px 0}
 .stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px;text-align:center}
-.stat b{display:block;font-size:20px;color:var(--gold)}.stat span{font-size:12px;color:var(--muted)}
+.stat b{display:block;font-size:20px;color:var(--accent)}.stat span{font-size:12px;color:var(--muted)}
 .empty{text-align:center;color:var(--muted);padding:22px 10px}
 .filecard{padding:10px 12px;margin:8px 0;white-space:normal}
 .filetop{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -498,13 +471,13 @@ a{color:#7db4ff}.switch{width:54px;height:30px;flex:none;accent-color:var(--gold
 .filebtns{display:flex;gap:6px;margin-top:8px}
 .filebtns button,.filebtns a{flex:1}
 .filebtns button{width:100%;margin:0;padding:8px 4px;font-size:13px}
-nav.tabs{position:fixed;bottom:0;right:0;left:0;background:rgba(10,18,38,.97);border-top:2px solid var(--gold2);display:flex;z-index:10;padding-bottom:env(safe-area-inset-bottom)}
+nav.tabs{position:fixed;bottom:0;right:0;left:0;background:rgba(10,18,38,.97);border-top:2px solid var(--accent2);display:flex;z-index:10;padding-bottom:env(safe-area-inset-bottom)}
 nav.tabs button{flex:1;background:none;border:0;color:var(--muted);padding:10px 2px 8px;font-size:12px;cursor:pointer}
 nav.tabs button .ic{display:block;font-size:20px;margin-bottom:2px}
-nav.tabs button.on{color:var(--gold);font-weight:800}
-#toast{position:fixed;bottom:96px;right:50%;transform:translateX(50%) translateY(20px);background:#1d2c52;color:var(--text);border:1px solid var(--gold2);border-radius:12px;padding:10px 18px;opacity:0;pointer-events:none;transition:.25s;z-index:20;max-width:92vw;text-align:center}
+nav.tabs button.on{color:var(--accent);font-weight:800}
+#toast{position:fixed;bottom:96px;right:50%;transform:translateX(50%) translateY(20px);background:#1d2c52;color:var(--text);border:1px solid var(--accent2);border-radius:12px;padding:10px 18px;opacity:0;pointer-events:none;transition:.25s;z-index:20;max-width:92vw;text-align:center}
 #toast.show{opacity:1;transform:translateX(50%)}
-.spin{display:inline-block;width:16px;height:16px;border:3px solid var(--line);border-top-color:var(--gold);border-radius:50%;animation:sp .7s linear infinite;vertical-align:-3px}
+.spin{display:inline-block;width:16px;height:16px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:sp .7s linear infinite;vertical-align:-3px}
 @keyframes sp{to{transform:rotate(360deg)}}
 @media(max-width:520px){.stats{grid-template-columns:repeat(2,1fr)}h1{font-size:18px}}
 </style></head><body>
@@ -514,7 +487,7 @@ nav.tabs button.on{color:var(--gold);font-weight:800}
 <main>
 <section id="chat" class="on">
 <div class="stats" id="dash"></div>
-<textarea id="task" rows="3" placeholder="اكتب طلبك يا وائل… مثال: سعر الذهب · ترجم: صباح الخير · 100 USD SAR · لخص: … · احسب 125*8"></textarea>
+<textarea id="task" rows="3" placeholder="اكتب طلبك يا وائل… مثال: احسب 125*8 · ترجم: صباح الخير · 5 km mile · لخص: …"></textarea>
 <button class="act" id="runbtn" onclick="runTask()">نفّذ</button><div id="out"></div>
 <h3>سجل المهام</h3><input id="taskq" placeholder="ابحث في المهام…" oninput="render()"><div id="tasks"></div></section>
 <section id="tools"><div class="card">دي أدواتي الحقيقية. كل أداة بتشتغل فعليًا، وبتتسجل في السجل، وعدد مرات استخدامها ونجاحها ظاهر. المفتاح المقفول من إعداداتك بيوقف أداته.</div>
